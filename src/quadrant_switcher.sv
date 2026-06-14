@@ -1,7 +1,9 @@
 `timescale 1ns/1ps
 // quadrant_switcher.sv
 //
-// Cycles VDMA MM2S start address through 4 quadrants on each frame_done edge.
+// Cycles VDMA MM2S start address through NUM_TILES tile positions on each
+// frame_done edge. Tile grid is NUM_COLS wide; NUM_TILES = NUM_COLS * NUM_ROWS.
+// Supports any even tile count: 4, 6, 8, 16, etc. -- configure via PS registers.
 //
 // Ports:
 //   s_axi_*     : AXI-Lite slave for PS configuration
@@ -11,13 +13,20 @@
 // PS registers (via s_axi):
 //   0x00: CTRL       [0] = enable
 //   0x04: BASE_ADDR  - framebuffer base address
-//   0x08: OUT_WIDTH  - output width in pixels
-//   0x0C: OUT_HEIGHT - output height in pixels
+//   0x08: OUT_WIDTH  - sub-frame width in pixels  (e.g. 1920)
+//   0x0C: OUT_HEIGHT - sub-frame height in pixels (e.g. 1080)
 //   0x10: BPP        - bytes per pixel
-//   0x14: STRIDE     - full input row stride in bytes
+//   0x14: STRIDE     - full output row stride in bytes (e.g. num_cols*out_width*bpp)
 //   0x18: VDMA_ADDR  - physical address of VDMA register space
-//   0x1C: STATUS     [1:0] = current_quadrant (read-only)
+//   0x1C: STATUS     (read-only)
+//           [31:24] = frame_cnt
+//           [23:16] = raw_cnt
+//           [14]    = fd_pending
+//           [13:10] = m_state
+//           [4:0]   = slot  - which tile was last written
 //   0x20: TRIG       write any value to manually trigger one FSM cycle (debug)
+//   0x24: NUM_COLS   - columns in the tile grid (default 2)
+//   0x28: NUM_TILES  - total tiles = NUM_COLS * NUM_ROWS (default 4)
 //
 // Fixes applied:
 //   1. Added M_CALC state so `quadrant` FF settles before addresses are latched.
@@ -42,7 +51,13 @@ module quadrant_switcher #(
 
     // Frame-done from VDMA mm2s_introut (level signal, held high until IOC cleared)
     input  logic frame_done,
-    output logic [1:0] quadrant_out,
+    input  logic master_servant,
+    input  logic start_servant_in,
+    output logic [4:0] slot_out,
+    output logic start_servant_out,
+    // Single-cycle pulse at each frame boundary — wire to glasses sync emitter
+    // (use pulse_stretch if the emitter needs a wider pulse)
+    output logic sync_out,
 
     // AXI-Lite slave for PS configuration
     input  logic [5:0]                s_axi_awaddr,
@@ -95,6 +110,8 @@ module quadrant_switcher #(
     logic [31:0] reg_vdma_addr;  // 0x18
     // 0x1C = STATUS (read-only)
     logic        sw_trig;        // 0x20: single-cycle pulse on write
+    logic [31:0] reg_num_cols;   // 0x24: columns in tile grid (default 2)
+    logic [31:0] reg_num_tiles;  // 0x28: total tiles = num_cols*num_rows (default 4)
 
     
 
@@ -144,12 +161,18 @@ module quadrant_switcher #(
     end
 
     // =========================================================
-    // Quadrant counter
+    // Tile counter: slot is the flat index (0..num_tiles-1),
+    // col_cnt/row_cnt are the 2D position -- avoids hardware division
+    // in the address computation.
     // =========================================================
-    logic [1:0] quadrant;
-    assign quadrant_out = quadrant;
+    logic [4:0] slot;
+    logic [4:0] col_cnt;
+    logic [4:0] row_cnt;
+    assign slot_out = slot;
+    assign sync_out = fd_sync[1] & ~fd_prev;
+
     // =========================================================
-    // Address computation (combinational, based on current quadrant)
+    // Address computation (combinational, based on col_cnt/row_cnt)
     // =========================================================
     logic [31:0] start_addr;
     logic [31:0] hsize;
@@ -157,8 +180,8 @@ module quadrant_switcher #(
 
     always_comb begin
         logic [31:0] x_offset, y_offset, offset_bytes;
-        x_offset     = (quadrant[0]) ? reg_out_width  : 32'd0;
-        y_offset     = (quadrant[1]) ? reg_out_height : 32'd0;
+        x_offset     = col_cnt * reg_out_width;
+        y_offset     = row_cnt * reg_out_height;
         offset_bytes = y_offset * reg_stride + x_offset * reg_bpp;
         start_addr   = reg_base_addr + offset_bytes;
         hsize        = reg_out_width * reg_bpp;
@@ -198,7 +221,10 @@ module quadrant_switcher #(
     // =========================================================
     // AXI-Lite master FSM
     // =========================================================
-    typedef enum logic [3:0] {
+    typedef enum logic [4:0] {
+        SYNC_IDLE,
+        M_WAIT_1,
+        M_WAIT_2,
         M_IDLE,
         M_CALC,     // FIX #1: one-cycle pause for quadrant FF to settle
         M_WR_BOTH,
@@ -211,12 +237,17 @@ module quadrant_switcher #(
 
     master_state_t m_state;
     logic [2:0]    wr_index;
+    logic first;
 
     always_ff @(posedge clk or negedge resetn) begin
         if (!resetn) begin
             m_state       <= M_IDLE;
             wr_index      <= 3'd0;
-            quadrant      <= 2'd0;
+            slot          <= 5'd0;
+            col_cnt       <= 5'd0;
+            row_cnt       <= 5'd0;
+            start_servant_out <= '0;
+            first <= '0;
             m_axi_awvalid <= 1'b0;
             m_axi_wvalid  <= 1'b0;
             m_axi_bready  <= 1'b0;
@@ -236,12 +267,40 @@ module quadrant_switcher #(
                 M_IDLE: begin
                     m_axi_bready <= 1'b0;
                     if (reg_ctrl[0] && fd_pending) begin
-                        quadrant <= quadrant + 2'd1;  // FF update scheduled
+                        // Advance tile position; wrap at num_tiles boundary
+                        if (slot == reg_num_tiles[4:0] - 5'd1) begin
+                            slot    <= 5'd0;
+                            col_cnt <= 5'd0;
+                            row_cnt <= 5'd0;
+                        end else begin
+                            slot <= slot + 5'd1;
+                            if (col_cnt == reg_num_cols[4:0] - 5'd1) begin
+                                col_cnt <= 5'd0;
+                                row_cnt <= row_cnt + 5'd1;
+                            end else begin
+                                col_cnt <= col_cnt + 5'd1;
+                            end
+                        end
                         wr_index <= 3'd0;
-                        m_state  <= M_CALC;           // wait one cycle (FIX #1)
+                        if(first == 0) begin
+                            if(master_servant) begin
+                                m_state <=  M_WAIT_1;
+                                start_servant_out <= 1;
+                            end else if (master_servant == 0 && start_servant_in) begin
+                                m_state <= M_WAIT_2;
+                            end
+                            first <= 1;
+                        end else begin
+                            m_state  <= M_CALC;
+                        end
                     end
                 end
-
+                M_WAIT_1: begin
+                    m_state <= M_WAIT_2
+                end
+                M_WAIT_2: begin
+                    m_state <= M_CALC;
+                end
                 // -------------------------------------------------
                 // FIX #1 + FIX #2:
                 //   quadrant FF has now settled.
@@ -402,6 +461,8 @@ module quadrant_switcher #(
             reg_stride     <= 32'd3840;
             reg_vdma_addr  <= '0;
             sw_trig        <= 1'b0;
+            reg_num_cols   <= 32'd2;
+            reg_num_tiles  <= 32'd4;
         end else begin
             sw_trig <= 1'b0;  // self-clearing every cycle
             if (s_aw_done && s_w_done && !s_axi_bvalid) begin
@@ -414,7 +475,9 @@ module quadrant_switcher #(
                     4'h5: reg_stride     <= s_axi_wdata;
                     4'h6: reg_vdma_addr  <= s_axi_wdata;
                     // 4'h7 = STATUS (read-only)
-                    4'h8: sw_trig        <= 1'b1;  // any write triggers one FSM cycle
+                    4'h8: sw_trig        <= 1'b1;
+                    4'h9: reg_num_cols   <= s_axi_wdata;
+                    4'hA: reg_num_tiles  <= s_axi_wdata;
                 endcase
             end
         end
@@ -455,7 +518,7 @@ module quadrant_switcher #(
                     4'h4: s_axi_rdata <= reg_bpp;
                     4'h5: s_axi_rdata <= reg_stride;
                     4'h6: s_axi_rdata <= reg_vdma_addr;
-                    4'h7: s_axi_rdata <= {frame_cnt, raw_cnt, 7'd0, fd_pending, m_state[3:0], 2'd0, quadrant};
+                    4'h7: s_axi_rdata <= {frame_cnt, raw_cnt, 7'd0, fd_pending, m_state[3:0], 2'd0, slot};
                     // 0x20 (4'h8) = TRIG write-only, reads as 0
                     default: s_axi_rdata <= '0;
                 endcase
