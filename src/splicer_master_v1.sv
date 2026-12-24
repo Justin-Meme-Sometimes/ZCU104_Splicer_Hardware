@@ -100,6 +100,19 @@ module quadrant_switcher #(
 
     
 
+    typedef enum logic [3:0] {
+        M_IDLE,
+        M_CALC,     // FIX #1: one-cycle pause for quadrant FF to settle
+        M_WR_BOTH,
+        M_WR_ADDR,
+        M_WR_DATA,
+        M_WR_RESP,
+        M_NEXT,
+        M_DONE
+    } master_state_t;
+
+    master_state_t m_state;
+
     // =========================================================
     // Clock-domain crossing: frame_done is 300 MHz, clk is 100 MHz.
     // 2-FF synchroniser brings it into the 100 MHz domain before
@@ -200,19 +213,33 @@ module quadrant_switcher #(
     // =========================================================
     // AXI-Lite master FSM
     // =========================================================
-    typedef enum logic [3:0] {
-        M_IDLE,
-        M_CALC,     // FIX #1: one-cycle pause for quadrant FF to settle
-        M_WR_BOTH,
-        M_WR_ADDR,
-        M_WR_DATA,
-        M_WR_RESP,
-        M_NEXT,
-        M_DONE
-    } master_state_t;
-
-    master_state_t m_state;
     logic [2:0]    wr_index;
+
+    logic qr_sync, qr_sync_1;
+    logic [19:0] qr_cnt;
+    logic        qr_db, qr_db_q, qr_pending;
+
+    always_ff @(posedge clk or negedge resetn) begin
+        if (!resetn) begin
+            qr_sync <= 0;
+            qr_sync_1 <= 0;
+            qr_cnt <= 0;
+            qr_db <= 0;
+            qr_db_q <= 0;
+            qr_pending <= 0;
+        end else begin
+            qr_sync <= quadrant_reset_button;
+            qr_sync_1 <= qr_sync;
+
+            if (qr_sync_1 == qr_db)        qr_cnt <= 0;
+            else if (qr_cnt == 1_000_000)  qr_db  <= qr_sync_1;   // 10 ms @ 100 MHz
+            else                           qr_cnt <= qr_cnt + 1;
+            qr_db_q <= qr_db;
+
+            if (qr_db & ~qr_db_q)                                    qr_pending <= 1;  // press
+            else if (m_state == M_IDLE && reg_ctrl[0] && fd_pending) qr_pending <= 0;  // used
+        end
+    end
 
     always_ff @(posedge clk or negedge resetn) begin
         if (!resetn) begin
@@ -224,12 +251,14 @@ module quadrant_switcher #(
             m_axi_bready  <= 1'b0;
             m_axi_awaddr  <= '0;
             m_axi_wdata   <= '0;
+            quad_reset_out <= '0;
             m_axi_wstrb   <= 4'hF;
             for (int i = 0; i < 5; i++) begin
                 snap_addr[i] <= '0;
                 snap_data[i] <= '0;
             end
         end else begin
+            quad_reset_out <= 0;
             case (m_state)
 
                 // -------------------------------------------------
@@ -238,12 +267,11 @@ module quadrant_switcher #(
                 M_IDLE: begin
                     m_axi_bready <= 1'b0;
                     if (reg_ctrl[0] && fd_pending) begin
-                        if(quadrant_reset_button) begin
+                        if(qr_pending) begin
                             quadrant <= '0;
                             quad_reset_out <= 1;
                         end else begin
                             quadrant <= quadrant + 2'd1;  // FF update scheduled
-                            quadrant <= reset_out;
                         end
                         wr_index <= 3'd0;
                         m_state  <= M_CALC;           // wait one cycle (FIX #1)
