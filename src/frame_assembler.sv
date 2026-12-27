@@ -42,7 +42,7 @@
 //      100 MHz AXI clock). Edge detection now runs on fd_sync[1], the resolved
 //      output, rather than the raw async signal.
 
-module quadrant_switcher #(
+module frame_assembler #(
     parameter AXI_ADDR_WIDTH = 32,
     parameter AXI_DATA_WIDTH = 32
 )(

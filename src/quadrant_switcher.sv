@@ -296,7 +296,7 @@ module quadrant_switcher #(
                     end
                 end
                 M_WAIT_1: begin
-                    m_state <= M_WAIT_2
+                    m_state <= M_WAIT_2;
                 end
                 M_WAIT_2: begin
                     m_state <= M_CALC;
