@@ -14,7 +14,7 @@ set ips {
     frame_assembler     xilinx.com  frame_assembler
     quadrant_switcher   user.org    splicer_master_v1
     skew_buttons        xilinx.com  skew_buttons
-    splicer_gpio_config xilinx.com  splicer_gpio_config
+    splicer_gpio_config xilinx.com  splicer_gpio_config_master
 }
 # *************************************************************************** #
 
